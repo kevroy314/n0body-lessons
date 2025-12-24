@@ -1,0 +1,105 @@
+// =============================================================================
+// EXERCISE 3: Diffusion Compute Shader
+// =============================================================================
+// Simulates heat spreading across a surface.
+// Each cell moves toward the average of its neighbors.
+// =============================================================================
+
+#pragma kernel Initialize
+#pragma kernel Diffuse
+
+// Textures
+RWTexture2D<float4> Result;   // For Initialize
+Texture2D<float4> Input;      // For Diffuse (read)
+RWTexture2D<float4> Output;   // For Diffuse (write)
+
+// Parameters
+int Resolution;
+int HotSpotSize;
+float DiffusionRate;
+
+// =============================================================================
+// INITIALIZE KERNEL
+// =============================================================================
+// Creates a hot spot in the center, everything else cold.
+// =============================================================================
+
+[numthreads(8, 8, 1)]
+void Initialize(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)Resolution || id.y >= (uint)Resolution)
+        return;
+    
+    // Calculate distance from center
+    float2 center = float2(Resolution / 2.0, Resolution / 2.0);
+    float2 pos = float2(id.xy);
+    float dist = length(pos - center);
+    
+    // Hot spot in the center
+    float heat = 0.0;
+    if (dist < HotSpotSize)
+    {
+        // Smooth falloff from center
+        heat = 1.0 - (dist / HotSpotSize);
+    }
+    
+    Result[id.xy] = float4(heat, heat, heat, 1.0);
+}
+
+// =============================================================================
+// DIFFUSE KERNEL
+// =============================================================================
+// Each cell moves toward the average of its neighbors.
+//
+// Formula: new = current + rate * (average - current)
+// Which simplifies to: new = lerp(current, average, rate)
+//
+// EXERCISE: Implement the diffusion algorithm
+// =============================================================================
+
+[numthreads(8, 8, 1)]
+void Diffuse(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)Resolution || id.y >= (uint)Resolution)
+        return;
+    
+    // EXERCISE PART 1: Sample current cell value
+    //
+    // Read the current heat value at this position
+    
+    float current = 0.0; // YOUR CODE HERE
+    
+    
+    // EXERCISE PART 2: Sample neighbors and compute average
+    //
+    // Sample the 4 cardinal neighbors (up, down, left, right)
+    // Be careful at boundaries - clamp or wrap coordinates
+    //
+    // For sampling, use: Input.Load(int3(x, y, 0)).r
+    
+    float neighborSum = 0.0;
+    int neighborCount = 0;
+    
+    // YOUR CODE HERE - sample 4 neighbors and sum their values
+    // Remember to handle boundaries (don't read outside texture)
+    
+    
+    float average = 0.0; // YOUR CODE HERE - compute average from sum and count
+    
+    
+    // EXERCISE PART 3: Apply diffusion formula
+    //
+    // Blend current value toward the neighbor average based on DiffusionRate
+    // Use either:
+    //   new = current + DiffusionRate * (average - current)
+    // Or:
+    //   new = lerp(current, average, DiffusionRate)
+    // They're mathematically equivalent
+    
+    float newHeat = current; // YOUR CODE HERE - apply diffusion
+    
+    
+    // Write result
+    Output[id.xy] = float4(newHeat, newHeat, newHeat, 1.0);
+}
+

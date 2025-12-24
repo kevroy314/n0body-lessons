@@ -1,0 +1,32 @@
+#pragma kernel CSMain
+#pragma kernel PingPong
+
+Texture2D<float4> Input;
+RWTexture2D<float4> Output;
+
+int TextureWidth;
+int TextureHeight;
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)TextureWidth || id.y >= (uint)TextureHeight)
+        return;
+
+    float u = id.x / (float)TextureWidth;  // Replace this
+    float v = id.y / (float)TextureHeight;  // Replace this
+
+    Output[id.xy] = float4(u, 0, v, 1);
+}
+
+[numthreads(8, 8, 1)]
+void PingPong(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)TextureWidth || id.y >= (uint)TextureHeight)
+        return;
+ 
+    float4 current = Input.Load(int3(id.x, id.y, 0));
+    float next = current + float4(0.01, 0.01, 0.01, 1);
+    next = saturate(next);
+    Output[id.xy] = next;
+}

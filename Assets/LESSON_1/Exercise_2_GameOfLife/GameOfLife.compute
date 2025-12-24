@@ -1,0 +1,103 @@
+// =============================================================================
+// EXERCISE 2: Game of Life Compute Shader
+// =============================================================================
+// Implements Conway's Game of Life rules on the GPU.
+// Each cell is either alive (1) or dead (0).
+// =============================================================================
+
+#pragma kernel Initialize
+#pragma kernel Simulate
+
+// Textures
+RWTexture2D<float4> Result;   // For Initialize kernel
+Texture2D<float4> Input;      // For Simulate kernel (read)
+RWTexture2D<float4> Output;   // For Simulate kernel (write)
+
+// Parameters
+int Resolution;
+float Density;
+float Seed;
+
+// =============================================================================
+// HELPER: Random number generation
+// =============================================================================
+float Random(float2 st)
+{
+    return frac(sin(dot(st, float2(12.9898, 78.233))) * 43758.5453);
+}
+
+// =============================================================================
+// INITIALIZE KERNEL
+// =============================================================================
+// Sets up random initial state based on density parameter.
+// =============================================================================
+
+[numthreads(8, 8, 1)]
+void Initialize(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)Resolution || id.y >= (uint)Resolution)
+        return;
+    
+    // Generate random value for this cell
+    float r = Random(float2(id.xy) + Seed);
+    
+    // Cell is alive if random value is below density threshold
+    float alive = (r < Density) ? 1.0 : 0.0;
+    
+    Result[id.xy] = float4(alive, alive, alive, 1.0);
+}
+
+// =============================================================================
+// SIMULATE KERNEL
+// =============================================================================
+// Applies Game of Life rules:
+// - Live cell with 2-3 neighbors survives
+// - Dead cell with exactly 3 neighbors becomes alive
+// - All other cells die or stay dead
+//
+// EXERCISE: Implement the Game of Life rules
+// =============================================================================
+
+[numthreads(8, 8, 1)]
+void Simulate(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)Resolution || id.y >= (uint)Resolution)
+        return;
+    
+    // EXERCISE PART 1: Count live neighbors
+    //
+    // You need to sample the 8 neighboring cells and count how many are alive.
+    // Neighbors are at offsets: (-1,-1), (0,-1), (1,-1), (-1,0), (1,0), (-1,1), (0,1), (1,1)
+    //
+    // For reading from Input texture, use: Input.Load(int3(x, y, 0))
+    // The .r component contains the alive state (0 or 1)
+    //
+    // Handle boundaries: if a neighbor is outside the grid, treat it as dead (0)
+    // You can use wrap-around (modulo) or clamp - your choice
+    
+    int neighborCount = 0;
+    
+    // YOUR CODE HERE - count the 8 neighbors
+    
+    
+    // EXERCISE PART 2: Get current cell state
+    //
+    // Read whether this cell is currently alive or dead
+    
+    float currentState = 0.0; // YOUR CODE HERE
+    
+    
+    // EXERCISE PART 3: Apply Game of Life rules
+    //
+    // Based on currentState and neighborCount, determine the new state:
+    // - If alive AND (neighbors == 2 OR neighbors == 3) -> stay alive
+    // - If dead AND (neighbors == 3) -> become alive  
+    // - Otherwise -> dead
+    
+    float newState = 0.0; // YOUR CODE HERE
+    
+    
+    // Write the result
+    Output[id.xy] = float4(newState, newState, newState, 1.0);
+}
+

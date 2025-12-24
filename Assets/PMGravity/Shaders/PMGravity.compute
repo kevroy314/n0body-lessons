@@ -1,0 +1,884 @@
+// PM-Gravity Compute Shader
+// Implements Particle-Mesh gravity solver with conservative material transport
+
+#pragma kernel ClearFields
+#pragma kernel DepositMass
+#pragma kernel FFT_Horizontal
+#pragma kernel FFT_Vertical
+#pragma kernel IFFT_Horizontal
+#pragma kernel IFFT_Vertical
+#pragma kernel ApplyGreenFunction
+#pragma kernel ComputeGravityField
+#pragma kernel TransportMaterials
+#pragma kernel ApplyGravityToMaterials
+#pragma kernel IntegrateParticles
+#pragma kernel ApplyWeaponImpact
+#pragma kernel InitializePlanet
+#pragma kernel JacobiIteration
+#pragma kernel ComputeLocalGravity
+
+// ============================================
+// CONSTANTS
+// ============================================
+#define PI 3.14159265358979323846
+#define TWOPI 6.28318530717958647692
+#define GRAVITY_CONSTANT 6.674e-2 // Scaled for simulation
+
+// ============================================
+// BUFFERS AND TEXTURES
+// ============================================
+
+// Grid dimensions
+uint _GridSize;
+float _CellSize;
+float _DeltaTime;
+float _GravityStrength;
+
+// Mass density field (total)
+RWTexture2D<float> _MassDensity;
+
+// Gravitational potential (phi)
+RWTexture2D<float> _Potential;
+
+// Gravity field (vector)
+RWTexture2D<float2> _GravityField;
+
+// Complex buffers for FFT (real, imaginary)
+RWTexture2D<float2> _FFTBuffer;
+RWTexture2D<float2> _FFTBufferTemp;
+
+// Material fields: Rock
+RWTexture2D<float> _RockDensity;
+RWTexture2D<float2> _RockMomentum;
+
+// Material fields: Water
+RWTexture2D<float> _WaterDensity;
+RWTexture2D<float2> _WaterMomentum;
+
+// Material fields: Gas (Atmosphere)
+RWTexture2D<float> _GasDensity;
+RWTexture2D<float2> _GasMomentum;
+
+// Temporary buffers for flux computation
+RWTexture2D<float> _TempDensity;
+RWTexture2D<float2> _TempMomentum;
+
+// SDF for planet surface (negative inside, positive outside)
+RWTexture2D<float> _PlanetSDF;
+
+// Collision mask texture (from game assets)
+Texture2D<float> _CollisionMask;
+SamplerState sampler_CollisionMask;
+
+// Particle buffer for debris
+struct Particle
+{
+    float2 position;
+    float2 velocity;
+    float mass;
+    int active;
+};
+
+RWStructuredBuffer<Particle> _Particles;
+uint _ParticleCount;
+
+// Weapon parameters
+float2 _WeaponPosition;
+float _WeaponRadius;
+float _WeaponStrength;
+int _WeaponType; // 0=Explosion, 1=Laser, 2=Gravity
+
+// Planet initialization parameters
+float2 _PlanetCenter;
+float _PlanetRadius;
+float _AtmosphereRadius;
+float _WaterLevel;
+float _CoreDensity;
+
+// ============================================
+// HELPER FUNCTIONS
+// ============================================
+
+float2 ComplexMul(float2 a, float2 b)
+{
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+float2 ComplexExp(float angle)
+{
+    return float2(cos(angle), sin(angle));
+}
+
+uint BitReverse(uint x, uint bits)
+{
+    uint result = 0;
+    for (uint i = 0; i < bits; i++)
+    {
+        result = (result << 1) | (x & 1);
+        x >>= 1;
+    }
+    return result;
+}
+
+uint Log2(uint x)
+{
+    uint result = 0;
+    while (x > 1)
+    {
+        x >>= 1;
+        result++;
+    }
+    return result;
+}
+
+float2 GetCellCenter(uint2 id)
+{
+    return (float2(id) + 0.5) * _CellSize;
+}
+
+// Periodic boundary wrapping
+uint2 WrapCoord(int2 coord)
+{
+    return uint2(
+        (coord.x % (int)_GridSize + (int)_GridSize) % (int)_GridSize,
+        (coord.y % (int)_GridSize + (int)_GridSize) % (int)_GridSize
+    );
+}
+
+// ============================================
+// KERNEL: Clear Fields
+// ============================================
+[numthreads(8, 8, 1)]
+void ClearFields(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    _MassDensity[id.xy] = 0;
+    _Potential[id.xy] = 0;
+    _GravityField[id.xy] = float2(0, 0);
+    _FFTBuffer[id.xy] = float2(0, 0);
+    _FFTBufferTemp[id.xy] = float2(0, 0);
+}
+
+// ============================================
+// KERNEL: Deposit Mass
+// ============================================
+[numthreads(8, 8, 1)]
+void DepositMass(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    // Sum all material densities into total mass
+    float totalMass = 0;
+    totalMass += _RockDensity[id.xy];
+    totalMass += _WaterDensity[id.xy];
+    totalMass += _GasDensity[id.xy] * 0.1; // Gas contributes less to gravity
+    
+    // Check collision mask from game assets
+    float2 uv = float2(id.xy) / float(_GridSize);
+    float collisionMass = _CollisionMask.SampleLevel(sampler_CollisionMask, uv, 0).r;
+    totalMass += collisionMass * _CoreDensity;
+    
+    _MassDensity[id.xy] = totalMass;
+    
+    // Copy to FFT buffer for Poisson solve
+    _FFTBuffer[id.xy] = float2(totalMass, 0);
+}
+
+// ============================================
+// KERNEL: FFT Horizontal Pass
+// ============================================
+[numthreads(1, 64, 1)]
+void FFT_Horizontal(uint3 id : SV_DispatchThreadID)
+{
+    if (id.y >= _GridSize) return;
+    
+    uint bits = Log2(_GridSize);
+    
+    // Bit-reversal permutation
+    for (uint i = 0; i < _GridSize; i++)
+    {
+        uint j = BitReverse(i, bits);
+        if (i < j)
+        {
+            float2 temp = _FFTBuffer[uint2(i, id.y)];
+            _FFTBuffer[uint2(i, id.y)] = _FFTBuffer[uint2(j, id.y)];
+            _FFTBuffer[uint2(j, id.y)] = temp;
+        }
+    }
+    
+    // Cooley-Tukey FFT
+    for (uint s = 1; s <= bits; s++)
+    {
+        uint m = 1 << s;
+        uint m2 = m >> 1;
+        float2 w_m = ComplexExp(-TWOPI / m);
+        
+        for (uint k = 0; k < _GridSize; k += m)
+        {
+            float2 w = float2(1, 0);
+            for (uint j2 = 0; j2 < m2; j2++)
+            {
+                uint idx1 = k + j2;
+                uint idx2 = k + j2 + m2;
+                
+                float2 t = ComplexMul(w, _FFTBuffer[uint2(idx2, id.y)]);
+                float2 u = _FFTBuffer[uint2(idx1, id.y)];
+                
+                _FFTBuffer[uint2(idx1, id.y)] = u + t;
+                _FFTBuffer[uint2(idx2, id.y)] = u - t;
+                
+                w = ComplexMul(w, w_m);
+            }
+        }
+    }
+}
+
+// ============================================
+// KERNEL: FFT Vertical Pass
+// ============================================
+[numthreads(64, 1, 1)]
+void FFT_Vertical(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize) return;
+    
+    uint bits = Log2(_GridSize);
+    
+    // Copy to temp for processing
+    for (uint i = 0; i < _GridSize; i++)
+    {
+        _FFTBufferTemp[uint2(id.x, i)] = _FFTBuffer[uint2(id.x, i)];
+    }
+    
+    // Bit-reversal permutation
+    for (uint i2 = 0; i2 < _GridSize; i2++)
+    {
+        uint j = BitReverse(i2, bits);
+        if (i2 < j)
+        {
+            float2 temp = _FFTBufferTemp[uint2(id.x, i2)];
+            _FFTBufferTemp[uint2(id.x, i2)] = _FFTBufferTemp[uint2(id.x, j)];
+            _FFTBufferTemp[uint2(id.x, j)] = temp;
+        }
+    }
+    
+    // Cooley-Tukey FFT
+    for (uint s = 1; s <= bits; s++)
+    {
+        uint m = 1 << s;
+        uint m2 = m >> 1;
+        float2 w_m = ComplexExp(-TWOPI / m);
+        
+        for (uint k = 0; k < _GridSize; k += m)
+        {
+            float2 w = float2(1, 0);
+            for (uint j2 = 0; j2 < m2; j2++)
+            {
+                uint idx1 = k + j2;
+                uint idx2 = k + j2 + m2;
+                
+                float2 t = ComplexMul(w, _FFTBufferTemp[uint2(id.x, idx2)]);
+                float2 u = _FFTBufferTemp[uint2(id.x, idx1)];
+                
+                _FFTBufferTemp[uint2(id.x, idx1)] = u + t;
+                _FFTBufferTemp[uint2(id.x, idx2)] = u - t;
+                
+                w = ComplexMul(w, w_m);
+            }
+        }
+    }
+    
+    // Copy back
+    for (uint i3 = 0; i3 < _GridSize; i3++)
+    {
+        _FFTBuffer[uint2(id.x, i3)] = _FFTBufferTemp[uint2(id.x, i3)];
+    }
+}
+
+// ============================================
+// KERNEL: Apply Green's Function (Poisson Solve in Frequency Domain)
+// ============================================
+[numthreads(8, 8, 1)]
+void ApplyGreenFunction(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    // Compute wave numbers
+    float kx = (id.x <= _GridSize / 2) ? (float)id.x : (float)id.x - (float)_GridSize;
+    float ky = (id.y <= _GridSize / 2) ? (float)id.y : (float)id.y - (float)_GridSize;
+    
+    kx *= TWOPI / (_GridSize * _CellSize);
+    ky *= TWOPI / (_GridSize * _CellSize);
+    
+    // Green's function: -1 / (kx² + ky²)
+    float k2 = kx * kx + ky * ky;
+    
+    float2 fftVal = _FFTBuffer[id.xy];
+    
+    if (k2 > 1e-10)
+    {
+        // Multiply by Green's function and gravity constant
+        float greenFunc = -_GravityStrength / k2;
+        _FFTBuffer[id.xy] = fftVal * greenFunc;
+    }
+    else
+    {
+        // DC component - set to zero (removes constant offset)
+        _FFTBuffer[id.xy] = float2(0, 0);
+    }
+}
+
+// ============================================
+// KERNEL: IFFT Horizontal Pass
+// ============================================
+[numthreads(1, 64, 1)]
+void IFFT_Horizontal(uint3 id : SV_DispatchThreadID)
+{
+    if (id.y >= _GridSize) return;
+    
+    uint bits = Log2(_GridSize);
+    
+    // Conjugate for inverse
+    for (uint i = 0; i < _GridSize; i++)
+    {
+        float2 val = _FFTBuffer[uint2(i, id.y)];
+        _FFTBuffer[uint2(i, id.y)] = float2(val.x, -val.y);
+    }
+    
+    // Bit-reversal permutation
+    for (uint i2 = 0; i2 < _GridSize; i2++)
+    {
+        uint j = BitReverse(i2, bits);
+        if (i2 < j)
+        {
+            float2 temp = _FFTBuffer[uint2(i2, id.y)];
+            _FFTBuffer[uint2(i2, id.y)] = _FFTBuffer[uint2(j, id.y)];
+            _FFTBuffer[uint2(j, id.y)] = temp;
+        }
+    }
+    
+    // Cooley-Tukey FFT
+    for (uint s = 1; s <= bits; s++)
+    {
+        uint m = 1 << s;
+        uint m2 = m >> 1;
+        float2 w_m = ComplexExp(-TWOPI / m);
+        
+        for (uint k = 0; k < _GridSize; k += m)
+        {
+            float2 w = float2(1, 0);
+            for (uint j2 = 0; j2 < m2; j2++)
+            {
+                uint idx1 = k + j2;
+                uint idx2 = k + j2 + m2;
+                
+                float2 t = ComplexMul(w, _FFTBuffer[uint2(idx2, id.y)]);
+                float2 u = _FFTBuffer[uint2(idx1, id.y)];
+                
+                _FFTBuffer[uint2(idx1, id.y)] = u + t;
+                _FFTBuffer[uint2(idx2, id.y)] = u - t;
+                
+                w = ComplexMul(w, w_m);
+            }
+        }
+    }
+    
+    // Conjugate and scale
+    float scale = 1.0 / _GridSize;
+    for (uint i3 = 0; i3 < _GridSize; i3++)
+    {
+        float2 val = _FFTBuffer[uint2(i3, id.y)];
+        _FFTBuffer[uint2(i3, id.y)] = float2(val.x * scale, -val.y * scale);
+    }
+}
+
+// ============================================
+// KERNEL: IFFT Vertical Pass
+// ============================================
+[numthreads(64, 1, 1)]
+void IFFT_Vertical(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize) return;
+    
+    uint bits = Log2(_GridSize);
+    
+    // Copy and conjugate
+    for (uint i = 0; i < _GridSize; i++)
+    {
+        float2 val = _FFTBuffer[uint2(id.x, i)];
+        _FFTBufferTemp[uint2(id.x, i)] = float2(val.x, -val.y);
+    }
+    
+    // Bit-reversal permutation
+    for (uint i2 = 0; i2 < _GridSize; i2++)
+    {
+        uint j = BitReverse(i2, bits);
+        if (i2 < j)
+        {
+            float2 temp = _FFTBufferTemp[uint2(id.x, i2)];
+            _FFTBufferTemp[uint2(id.x, i2)] = _FFTBufferTemp[uint2(id.x, j)];
+            _FFTBufferTemp[uint2(id.x, j)] = temp;
+        }
+    }
+    
+    // Cooley-Tukey FFT
+    for (uint s = 1; s <= bits; s++)
+    {
+        uint m = 1 << s;
+        uint m2 = m >> 1;
+        float2 w_m = ComplexExp(-TWOPI / m);
+        
+        for (uint k = 0; k < _GridSize; k += m)
+        {
+            float2 w = float2(1, 0);
+            for (uint j2 = 0; j2 < m2; j2++)
+            {
+                uint idx1 = k + j2;
+                uint idx2 = k + j2 + m2;
+                
+                float2 t = ComplexMul(w, _FFTBufferTemp[uint2(id.x, idx2)]);
+                float2 u = _FFTBufferTemp[uint2(id.x, idx1)];
+                
+                _FFTBufferTemp[uint2(id.x, idx1)] = u + t;
+                _FFTBufferTemp[uint2(id.x, idx2)] = u - t;
+                
+                w = ComplexMul(w, w_m);
+            }
+        }
+    }
+    
+    // Conjugate, scale, and store potential
+    float scale = 1.0 / _GridSize;
+    for (uint i3 = 0; i3 < _GridSize; i3++)
+    {
+        float2 val = _FFTBufferTemp[uint2(id.x, i3)];
+        _Potential[uint2(id.x, i3)] = val.x * scale;
+    }
+}
+
+// ============================================
+// KERNEL: Compute Gravity Field (g = -∇φ)
+// ============================================
+[numthreads(8, 8, 1)]
+void ComputeGravityField(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    // Central differences for gradient
+    uint2 left = WrapCoord(int2(id.x - 1, id.y));
+    uint2 right = WrapCoord(int2(id.x + 1, id.y));
+    uint2 down = WrapCoord(int2(id.x, id.y - 1));
+    uint2 up = WrapCoord(int2(id.x, id.y + 1));
+    
+    float dPhiDx = (_Potential[right] - _Potential[left]) / (2.0 * _CellSize);
+    float dPhiDy = (_Potential[up] - _Potential[down]) / (2.0 * _CellSize);
+    
+    // g = -∇φ
+    _GravityField[id.xy] = float2(-dPhiDx, -dPhiDy);
+}
+
+// ============================================
+// KERNEL: Transport Materials (Conservative Flux-Based)
+// ============================================
+
+// Helper for upwind flux
+float UpwindFlux(float rhoL, float rhoR, float velFace)
+{
+    return velFace > 0 ? rhoL * velFace : rhoR * velFace;
+}
+
+[numthreads(8, 8, 1)]
+void TransportMaterials(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    // Process each material type
+    // Get current cell values
+    float rockRho = _RockDensity[id.xy];
+    float2 rockMom = _RockMomentum[id.xy];
+    float waterRho = _WaterDensity[id.xy];
+    float2 waterMom = _WaterMomentum[id.xy];
+    float gasRho = _GasDensity[id.xy];
+    float2 gasMom = _GasMomentum[id.xy];
+    
+    // Compute velocities (with safety for low density)
+    float2 rockVel = rockRho > 0.001 ? rockMom / rockRho : float2(0, 0);
+    float2 waterVel = waterRho > 0.001 ? waterMom / waterRho : float2(0, 0);
+    float2 gasVel = gasRho > 0.001 ? gasMom / gasRho : float2(0, 0);
+    
+    // Get neighbor values
+    uint2 left = WrapCoord(int2(id.x - 1, id.y));
+    uint2 right = WrapCoord(int2(id.x + 1, id.y));
+    uint2 down = WrapCoord(int2(id.x, id.y - 1));
+    uint2 up = WrapCoord(int2(id.x, id.y + 1));
+    
+    // ---- ROCK TRANSPORT ----
+    // Rock is solid - only momentum changes, density is stable
+    // (Proper density advection requires double-buffering to avoid race conditions)
+    float2 newRockMom = rockMom * 0.95; // Damping
+    
+    // ---- WATER TRANSPORT ----
+    {
+        float rhoL = _WaterDensity[left];
+        float rhoR = _WaterDensity[right];
+        float rhoD = _WaterDensity[down];
+        float rhoU = _WaterDensity[up];
+        
+        float2 momL = _WaterMomentum[left];
+        float2 momR = _WaterMomentum[right];
+        float2 momD = _WaterMomentum[down];
+        float2 momU = _WaterMomentum[up];
+        
+        float2 velL = rhoL > 0.001 ? momL / rhoL : float2(0, 0);
+        float2 velR = rhoR > 0.001 ? momR / rhoR : float2(0, 0);
+        float2 velD = rhoD > 0.001 ? momD / rhoD : float2(0, 0);
+        float2 velU = rhoU > 0.001 ? momU / rhoU : float2(0, 0);
+        
+        // Face velocities (average)
+        float vxLeft = 0.5 * (velL.x + waterVel.x);
+        float vxRight = 0.5 * (waterVel.x + velR.x);
+        float vyDown = 0.5 * (velD.y + waterVel.y);
+        float vyUp = 0.5 * (waterVel.y + velU.y);
+        
+        // Density fluxes
+        float fluxL = UpwindFlux(rhoL, waterRho, vxLeft);
+        float fluxR = UpwindFlux(waterRho, rhoR, vxRight);
+        float fluxD = UpwindFlux(rhoD, waterRho, vyDown);
+        float fluxU = UpwindFlux(waterRho, rhoU, vyUp);
+        
+        float dRho = -_DeltaTime / _CellSize * ((fluxR - fluxL) + (fluxU - fluxD));
+        waterRho = max(0, waterRho + dRho);
+        
+        // Momentum fluxes (simplified)
+        float2 dMom = -_DeltaTime / _CellSize * (
+            (fluxR * velR - fluxL * velL) + 
+            (fluxU * velU - fluxD * velD)
+        );
+        waterMom = waterMom + dMom;
+        
+        // Viscous damping
+        waterMom *= 0.995;
+    }
+    
+    // ---- GAS TRANSPORT ----
+    {
+        float rhoL = _GasDensity[left];
+        float rhoR = _GasDensity[right];
+        float rhoD = _GasDensity[down];
+        float rhoU = _GasDensity[up];
+        
+        float2 momL = _GasMomentum[left];
+        float2 momR = _GasMomentum[right];
+        float2 momD = _GasMomentum[down];
+        float2 momU = _GasMomentum[up];
+        
+        float2 velL = rhoL > 0.001 ? momL / rhoL : float2(0, 0);
+        float2 velR = rhoR > 0.001 ? momR / rhoR : float2(0, 0);
+        float2 velD = rhoD > 0.001 ? momD / rhoD : float2(0, 0);
+        float2 velU = rhoU > 0.001 ? momU / rhoU : float2(0, 0);
+        
+        // Face velocities
+        float vxLeft = 0.5 * (velL.x + gasVel.x);
+        float vxRight = 0.5 * (gasVel.x + velR.x);
+        float vyDown = 0.5 * (velD.y + gasVel.y);
+        float vyUp = 0.5 * (gasVel.y + velU.y);
+        
+        // Density fluxes
+        float fluxL = UpwindFlux(rhoL, gasRho, vxLeft);
+        float fluxR = UpwindFlux(gasRho, rhoR, vxRight);
+        float fluxD = UpwindFlux(rhoD, gasRho, vyDown);
+        float fluxU = UpwindFlux(gasRho, rhoU, vyUp);
+        
+        float dRho = -_DeltaTime / _CellSize * ((fluxR - fluxL) + (fluxU - fluxD));
+        gasRho = max(0, gasRho + dRho);
+        
+        // Momentum fluxes
+        float2 dMom = -_DeltaTime / _CellSize * (
+            (fluxR * velR - fluxL * velL) + 
+            (fluxU * velU - fluxD * velD)
+        );
+        gasMom = gasMom + dMom;
+        
+        // Gas is less viscous - spreads more
+        gasMom *= 0.999;
+        
+        // Diffusion for gas (atmosphere spreading)
+        float diffusion = 0.1 * _DeltaTime;
+        gasRho += diffusion * (rhoL + rhoR + rhoD + rhoU - 4 * gasRho);
+    }
+    
+    // Store updated values
+    // Note: Rock density not modified in transport (would need double-buffering)
+    _RockMomentum[id.xy] = newRockMom;
+    _WaterDensity[id.xy] = waterRho;
+    _WaterMomentum[id.xy] = waterMom;
+    _GasDensity[id.xy] = gasRho;
+    _GasMomentum[id.xy] = gasMom;
+}
+
+// ============================================
+// KERNEL: Apply Gravity to Materials
+// ============================================
+[numthreads(8, 8, 1)]
+void ApplyGravityToMaterials(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    float2 g = _GravityField[id.xy];
+    
+    // Apply gravity force to momentum: m += ρ * g * dt
+    float rockRho = _RockDensity[id.xy];
+    float waterRho = _WaterDensity[id.xy];
+    float gasRho = _GasDensity[id.xy];
+    
+    // Rock - slow response to gravity (somewhat solid)
+    _RockMomentum[id.xy] += rockRho * g * _DeltaTime * 0.1;
+    
+    // Water - normal gravity response
+    _WaterMomentum[id.xy] += waterRho * g * _DeltaTime;
+    
+    // Gas - reduced gravity (buoyancy effect implicit)
+    _GasMomentum[id.xy] += gasRho * g * _DeltaTime * 0.5;
+    
+    // Escape velocity check for gas
+    float2 gasMom = _GasMomentum[id.xy];
+    float gasSpeed = length(gasMom) / max(gasRho, 0.001);
+    float gMag = length(g);
+    float escapeThreshold = sqrt(2.0 * gMag * _CellSize * 50.0); // Simplified escape condition
+    
+    if (gasSpeed > escapeThreshold && gMag < 0.1)
+    {
+        // Gas escaping - gradually remove
+        _GasDensity[id.xy] *= 0.99;
+        _GasMomentum[id.xy] *= 0.99;
+    }
+}
+
+// ============================================
+// KERNEL: Integrate Particles (Leapfrog)
+// ============================================
+[numthreads(64, 1, 1)]
+void IntegrateParticles(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ParticleCount) return;
+    
+    Particle p = _Particles[id.x];
+    if (p.active == 0) return;
+    
+    // Get gravity at particle position
+    float2 gridPos = p.position / _CellSize;
+    uint2 cellId = uint2(gridPos) % _GridSize;
+    float2 g = _GravityField[cellId];
+    
+    // Leapfrog integration
+    // v += 0.5 * g * dt
+    p.velocity += 0.5 * g * _DeltaTime;
+    
+    // x += v * dt
+    p.position += p.velocity * _DeltaTime;
+    
+    // Recompute g at new position
+    gridPos = p.position / _CellSize;
+    cellId = uint2(gridPos) % _GridSize;
+    g = _GravityField[cellId];
+    
+    // v += 0.5 * g * dt
+    p.velocity += 0.5 * g * _DeltaTime;
+    
+    // Boundary check - deactivate if out of bounds
+    float worldSize = _GridSize * _CellSize;
+    if (p.position.x < 0 || p.position.x > worldSize ||
+        p.position.y < 0 || p.position.y > worldSize)
+    {
+        p.active = 0;
+    }
+    
+    // Collision with dense material - deposit back into field
+    float localDensity = _RockDensity[cellId] + _WaterDensity[cellId];
+    if (localDensity > 1.0 && p.active == 1)
+    {
+        // Deposit mass and momentum
+        _RockDensity[cellId] += p.mass;
+        _RockMomentum[cellId] += p.mass * p.velocity;
+        p.active = 0;
+    }
+    
+    _Particles[id.x] = p;
+}
+
+// ============================================
+// KERNEL: Apply Weapon Impact
+// ============================================
+[numthreads(8, 8, 1)]
+void ApplyWeaponImpact(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    float2 cellCenter = GetCellCenter(id.xy);
+    float dist = length(cellCenter - _WeaponPosition);
+    
+    if (dist > _WeaponRadius) return;
+    
+    float falloff = 1.0 - (dist / _WeaponRadius);
+    falloff = falloff * falloff; // Quadratic falloff
+    
+    float2 direction = normalize(cellCenter - _WeaponPosition + float2(0.001, 0.001));
+    
+    if (_WeaponType == 0) // Explosion
+    {
+        // Remove rock, inject momentum outward
+        float rockRemoved = _RockDensity[id.xy] * falloff * _WeaponStrength * 0.3;
+        _RockDensity[id.xy] = max(0, _RockDensity[id.xy] - rockRemoved);
+        
+        // Convert some rock to gas (vaporization)
+        _GasDensity[id.xy] += rockRemoved * 0.2;
+        
+        // Inject momentum (explosion force)
+        float momentumInjection = _WeaponStrength * falloff * 5.0;
+        _RockMomentum[id.xy] += direction * momentumInjection * _RockDensity[id.xy];
+        _WaterMomentum[id.xy] += direction * momentumInjection * _WaterDensity[id.xy] * 2.0;
+        _GasMomentum[id.xy] += direction * momentumInjection * _GasDensity[id.xy] * 5.0;
+        
+        // Update SDF for crater
+        _PlanetSDF[id.xy] += falloff * _WeaponStrength * 0.3;
+    }
+    else if (_WeaponType == 1) // Laser (heat - vaporizes material)
+    {
+        // Convert rock to gas
+        float conversion = min(_RockDensity[id.xy], falloff * _WeaponStrength * 0.2);
+        _RockDensity[id.xy] -= conversion;
+        _GasDensity[id.xy] += conversion;
+        
+        // Evaporate water
+        float waterEvap = min(_WaterDensity[id.xy], falloff * _WeaponStrength * 0.5);
+        _WaterDensity[id.xy] -= waterEvap;
+        _GasDensity[id.xy] += waterEvap;
+        
+        // Heat expands gas
+        _GasMomentum[id.xy] += direction * falloff * _WeaponStrength * _GasDensity[id.xy];
+    }
+    else if (_WeaponType == 2) // Gravity weapon (pulls material)
+    {
+        float pullStrength = _WeaponStrength * falloff;
+        float2 pullDir = -direction; // Toward weapon
+        
+        _RockMomentum[id.xy] += pullDir * pullStrength * _RockDensity[id.xy];
+        _WaterMomentum[id.xy] += pullDir * pullStrength * _WaterDensity[id.xy] * 2.0;
+        _GasMomentum[id.xy] += pullDir * pullStrength * _GasDensity[id.xy] * 5.0;
+    }
+}
+
+// ============================================
+// KERNEL: Initialize Planet
+// ============================================
+[numthreads(8, 8, 1)]
+void InitializePlanet(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    float2 cellCenter = GetCellCenter(id.xy);
+    float dist = length(cellCenter - _PlanetCenter);
+    
+    // SDF: negative inside, positive outside
+    float sdf = dist - _PlanetRadius;
+    _PlanetSDF[id.xy] = sdf;
+    
+    // Rock core
+    if (dist < _PlanetRadius)
+    {
+        // Density falls off toward surface
+        float normalizedDist = dist / _PlanetRadius;
+        float density = _CoreDensity * (1.0 - normalizedDist * 0.5);
+        _RockDensity[id.xy] = density;
+        _RockMomentum[id.xy] = float2(0, 0);
+    }
+    else
+    {
+        _RockDensity[id.xy] = 0;
+        _RockMomentum[id.xy] = float2(0, 0);
+    }
+    
+    // Water layer (between surface and water level)
+    if (dist < _PlanetRadius + _WaterLevel && dist > _PlanetRadius * 0.9)
+    {
+        float waterDensity = 0.5 * (1.0 - abs(dist - _PlanetRadius) / _WaterLevel);
+        _WaterDensity[id.xy] = max(0, waterDensity);
+        _WaterMomentum[id.xy] = float2(0, 0);
+    }
+    else
+    {
+        _WaterDensity[id.xy] = 0;
+        _WaterMomentum[id.xy] = float2(0, 0);
+    }
+    
+    // Atmosphere
+    if (dist < _AtmosphereRadius && dist > _PlanetRadius * 0.8)
+    {
+        float atmDist = (dist - _PlanetRadius * 0.8) / (_AtmosphereRadius - _PlanetRadius * 0.8);
+        float gasDensity = 0.3 * exp(-atmDist * 3.0);
+        _GasDensity[id.xy] = gasDensity;
+        _GasMomentum[id.xy] = float2(0, 0);
+    }
+    else if (dist >= _AtmosphereRadius)
+    {
+        _GasDensity[id.xy] = 0;
+        _GasMomentum[id.xy] = float2(0, 0);
+    }
+}
+
+// ============================================
+// KERNEL: Jacobi Iteration (Simple Poisson Solver)
+// One iteration of Jacobi relaxation for: ∇²φ = ρ
+// ============================================
+[numthreads(8, 8, 1)]
+void JacobiIteration(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    // Get neighbors with wrapping
+    uint2 left = WrapCoord(int2(id.x - 1, id.y));
+    uint2 right = WrapCoord(int2(id.x + 1, id.y));
+    uint2 down = WrapCoord(int2(id.x, id.y - 1));
+    uint2 up = WrapCoord(int2(id.x, id.y + 1));
+    
+    // Read neighbor potentials from temp buffer
+    float phiL = _FFTBuffer[left].x;
+    float phiR = _FFTBuffer[right].x;
+    float phiD = _FFTBuffer[down].x;
+    float phiU = _FFTBuffer[up].x;
+    
+    // Read source term (mass density)
+    float rho = _MassDensity[id.xy];
+    
+    // Jacobi update: φ_new = (1/4) * (φ_L + φ_R + φ_D + φ_U - h²ρ)
+    float h2 = _CellSize * _CellSize;
+    float phiNew = 0.25 * (phiL + phiR + phiD + phiU - h2 * rho * _GravityStrength);
+    
+    // Store in potential (will be copied to FFTBuffer for next iteration)
+    _Potential[id.xy] = phiNew;
+}
+
+// ============================================
+// KERNEL: Compute Local Gravity (Simple Radial)
+// Fast approximation - gravity points toward world center
+// ============================================
+[numthreads(8, 8, 1)]
+void ComputeLocalGravity(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GridSize || id.y >= _GridSize) return;
+    
+    float2 cellCenter = GetCellCenter(id.xy);
+    float2 worldCenter = float2(_GridSize * _CellSize * 0.5, _GridSize * _CellSize * 0.5);
+    
+    // Simple radial gravity toward world center
+    float2 toCenter = worldCenter - cellCenter;
+    float dist = length(toCenter) + 0.001;
+    
+    // Gravity magnitude - simple and stable
+    float gravityMag = _GravityStrength * 0.1;
+    
+    float2 gravityDir = toCenter / dist;
+    _GravityField[id.xy] = gravityDir * gravityMag;
+    _Potential[id.xy] = -gravityMag * dist;
+}
+

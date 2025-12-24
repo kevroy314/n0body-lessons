@@ -1,0 +1,136 @@
+// =============================================================================
+// EXERCISE 1: Noise Field Generator
+// =============================================================================
+// This compute shader generates a noise field on the GPU.
+// You'll implement a simple noise function and octave layering.
+// =============================================================================
+
+#pragma kernel GenerateNoise
+
+// Output texture
+RWTexture2D<float4> Result;
+
+// Parameters (set from C#)
+float NoiseScale;
+int Octaves;
+float Persistence;
+float Seed;
+int Resolution;
+
+// =============================================================================
+// PART 1: Hash Function
+// =============================================================================
+// A hash function takes integer coordinates and returns a pseudo-random float.
+// This is the foundation of procedural noise.
+//
+// EXERCISE: Implement a hash function
+// 
+// Requirements:
+// - Input: int2 (grid coordinates)
+// - Output: float in range [0, 1]
+// - Must be deterministic (same input = same output)
+// - Should look "random" (no obvious patterns)
+//
+// Approach: Use large prime multipliers and frac() to get pseudo-randomness.
+// The formula involves multiplying coordinates by primes, adding them,
+// taking sin() of the result, multiplying by a large number, and using frac().
+// =============================================================================
+
+float Hash(int2 p)
+{
+    return frac(sin(dot(p, float2(443.897, 441.423))));
+}
+
+// =============================================================================
+// PART 2: Smooth Noise
+// =============================================================================
+// Raw hash values are discontinuous (each pixel is independent).
+// Smooth noise interpolates between grid points for continuous gradients.
+//
+// EXERCISE: Implement smooth noise
+//
+// Requirements:
+// - Input: float2 position (can be fractional)
+// - Output: float in range [0, 1]
+// - Sample the 4 corners of the grid cell containing this position
+// - Interpolate smoothly between them
+//
+// Steps:
+// 1. Find the integer grid cell (floor of position)
+// 2. Find the fractional position within that cell
+// 3. Hash the 4 corners: (x,y), (x+1,y), (x,y+1), (x+1,y+1)
+// 4. Interpolate between corners using the fractional position
+// =============================================================================
+
+float SmoothNoise(float2 pos)
+{
+    // YOUR CODE HERE
+    
+    // Step 1: Get integer and fractional parts
+    int2 i = floor(pos);
+    float2 f = frac(pos);
+    
+    // Step 2: Hash the four corners
+    float c00 = Hash(i + float2(0, 0));
+    float c10 = Hash(i + float2(1, 0));
+    float c01 = Hash(i + float2(0, 1));
+    float c11 = Hash(i + float2(1, 1));
+    
+    // Step 3: Interpolate horizontally (bottom edge, then top edge)
+    float b = lerp(c00, c10, f.x);
+    float t = lerp(c01, c11, f.x);
+
+    // Step 4: Interpolate vertically between the two horizontal results
+    float m = lerp(b, t, f.y);
+    
+    return m; // Replace this
+}
+
+// =============================================================================
+// PART 3: Fractal Brownian Motion (fBm)
+// =============================================================================
+// Layering multiple octaves of noise creates rich, natural-looking patterns.
+// Each octave has higher frequency and lower amplitude.
+//
+// EXERCISE: Implement octave layering
+//
+// Requirements:
+// - Sample noise at increasing frequencies
+// - Each octave: frequency doubles, amplitude multiplied by persistence
+// - Sum all octaves and normalize
+//
+// Example with 4 octaves, persistence 0.5:
+//   Octave 1: freq=1,  amp=1.0    -> sample(pos * 1)  * 1.0
+//   Octave 2: freq=2,  amp=0.5    -> sample(pos * 2)  * 0.5
+//   Octave 3: freq=4,  amp=0.25   -> sample(pos * 4)  * 0.25
+//   Octave 4: freq=8,  amp=0.125  -> sample(pos * 8)  * 0.125
+// =============================================================================
+
+float FractalNoise(float2 pos, int numOctaves, float persist)
+{
+    // YOUR CODE HERE
+    
+    // Accumulate noise value and track total amplitude for normalization
+    
+    
+    return 0.0; // Replace this
+}
+
+// =============================================================================
+// MAIN KERNEL
+// =============================================================================
+
+[numthreads(8, 8, 1)]
+void GenerateNoise(uint3 id : SV_DispatchThreadID)
+{
+    // Bounds check
+    if (id.x >= (uint)Resolution || id.y >= (uint)Resolution)
+        return;
+
+    float2 pos = float2(id.x, id.y); // Calculate scaled position
+    
+    float noiseValue = Hash(pos); // Call FractalNoise
+    
+    Result[id.xy] = noiseValue; // Write result
+}
+

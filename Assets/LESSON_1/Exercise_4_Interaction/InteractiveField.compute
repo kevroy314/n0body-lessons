@@ -1,0 +1,96 @@
+// =============================================================================
+// EXERCISE 4: Interactive Field Compute Shader
+// =============================================================================
+// Adds painting capability to the diffusion simulation.
+// =============================================================================
+
+#pragma kernel Clear
+#pragma kernel Paint
+#pragma kernel Diffuse
+
+// Textures
+RWTexture2D<float4> Result;   // For Clear and Paint
+Texture2D<float4> Input;      // For Diffuse
+RWTexture2D<float4> Output;   // For Diffuse
+RWTexture2D<float4> Target;   // For Paint (same as Result, but clearer name)
+
+// Parameters
+int Resolution;
+float DiffusionRate;
+
+// Brush parameters
+int BrushX;
+int BrushY;
+int BrushSize;
+float BrushIntensity;
+
+// =============================================================================
+// CLEAR KERNEL
+// =============================================================================
+// Sets all cells to zero.
+// =============================================================================
+
+[numthreads(8, 8, 1)]
+void Clear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)Resolution || id.y >= (uint)Resolution)
+        return;
+    
+    Result[id.xy] = float4(0, 0, 0, 1);
+}
+
+// =============================================================================
+// PAINT KERNEL
+// =============================================================================
+// Adds (or removes) heat in a circular brush area.
+//
+// EXERCISE: Implement brush painting
+// =============================================================================
+
+[numthreads(8, 8, 1)]
+void Paint(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)Resolution || id.y >= (uint)Resolution)
+        return;
+    
+    // EXERCISE: Paint a circular brush
+    //
+    // Steps:
+    // 1. Calculate distance from this pixel to brush center (BrushX, BrushY)
+    // 2. If distance is less than BrushSize:
+    //    a. Calculate falloff (1.0 at center, 0.0 at edge)
+    //    b. Read current value
+    //    c. Add (intensity * falloff) to current value
+    //    d. Clamp result to [0, 1] range
+    //    e. Write back
+    // 3. If distance is >= BrushSize, don't modify this pixel
+    
+    // YOUR CODE HERE
+    
+}
+
+// =============================================================================
+// DIFFUSE KERNEL
+// =============================================================================
+// Same as Exercise 3 - copy your implementation or reimplement.
+// =============================================================================
+
+[numthreads(8, 8, 1)]
+void Diffuse(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)Resolution || id.y >= (uint)Resolution)
+        return;
+    
+    // EXERCISE: Copy or reimplement diffusion from Exercise 3
+    //
+    // 1. Read current value
+    // 2. Sample 4 neighbors (with boundary handling)
+    // 3. Compute average
+    // 4. Blend toward average: lerp(current, average, DiffusionRate)
+    // 5. Write result
+    
+    // YOUR CODE HERE
+    
+    Output[id.xy] = float4(0, 0, 0, 1); // Replace with actual implementation
+}
+
